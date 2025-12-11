@@ -1,0 +1,25 @@
+# Core async and HTTP
+aiohttp>=3.9.0
+asyncio-compat>=0.1.0  # For asyncio compatibility
+
+# Data processing
+numpy>=1.21.0
+
+# Audio processing
+sounddevice>=0.4.6
+pyaudio>=0.2.13  # Alternative audio backend (optional)
+
+# WebRTC VAD (REQUIRED for production - better speech detection)
+webrtcvad>=2.0.10
+
+# Environment and configuration
+python-dotenv>=1.0.0
+
+# Testing (optional but recommended)
+pytest>=7.0.0
+pytest-asyncio>=0.21.0
+
+# Development tools (optional)
+black>=23.0.0  # Code formatter
+flake8>=6.0.0  # Linter
+mypy>=1.0.0    # Type checker
