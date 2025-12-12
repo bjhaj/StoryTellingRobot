@@ -64,6 +64,9 @@ class StateMachine:
             # Interrupt: user speaks while agent is responding
             (AgentState.RESPONDING, EventType.SPEECH_STARTED): AgentState.LISTENING,
 
+            # Restart: user speaks again while already listening (generates new sequence ID)
+            (AgentState.LISTENING, EventType.SPEECH_STARTED): AgentState.LISTENING,
+
             # Error handling - return to idle from any state
             (AgentState.LISTENING, EventType.ERROR): AgentState.IDLE,
             (AgentState.RESPONDING, EventType.ERROR): AgentState.IDLE,
@@ -116,22 +119,27 @@ class StateMachine:
         Notifies observers of state changes.
         """
         if not self.can_transition(event):
-            logger.debug(
-                f"No valid transition from {self._current_state} on {event.type}"
+            logger.warning(
+                f"Failed transition: {self._current_state.name} + {event.type.name} "
+                f"(current_seq: {self._current_sequence_id}, event_seq: {event.sequence_id})"
             )
             return False
 
         old_state = self._current_state
+        old_sequence_id = self._current_sequence_id
         new_state = self._transitions[(self._current_state, event.type)]
 
         # Generate new sequence ID when entering LISTENING state
+        # ALWAYS generate new ID, even if already in LISTENING (restart scenario)
         # State machine OWNS sequence IDs (not VAD loop)
         if new_state == AgentState.LISTENING:
             from src.core.events import generate_sequence_id
             self._current_sequence_id = generate_sequence_id()
+            logger.info(f"Generated new sequence ID: {self._current_sequence_id} (previous: {old_sequence_id})")
 
         # Clear sequence ID when returning to IDLE
         if new_state == AgentState.IDLE:
+            logger.info(f"Clearing sequence ID: {self._current_sequence_id}")
             self._current_sequence_id = None
 
         # Update state

@@ -39,16 +39,43 @@ class CartesiaTTSClient(CancellableTask):
         self.encoding = encoding
         self.base_url = "wss://api.cartesia.ai/tts/websocket"
 
-    async def synthesize_stream(self, text_stream: AsyncIterator[str]) -> AsyncIterator[np.ndarray]:
+    async def synthesize_stream(self, text_stream: AsyncIterator[str], max_retries: int = 3) -> AsyncIterator[np.ndarray]:
         """
-        Synthesize text stream to audio chunks with streaming.
+        Synthesize text stream to audio chunks with streaming and retry logic.
 
         Args:
             text_stream: Stream of text tokens
+            max_retries: Maximum number of retry attempts (default: 3)
 
         Yields:
             Float32 audio chunks
         """
+        # Collect all text first since we can't replay an async iterator
+        text_tokens = []
+        async for token in text_stream:
+            if self.is_cancelled():
+                raise asyncio.CancelledError("TTS task was cancelled")
+            text_tokens.append(token)
+
+        # Try synthesis with retries
+        for attempt in range(max_retries):
+            try:
+                async for chunk in self._synthesize_attempt(text_tokens, attempt):
+                    yield chunk
+                return  # Success - exit retry loop
+            except asyncio.CancelledError:
+                raise  # Don't retry on cancellation
+            except Exception as e:
+                if attempt < max_retries - 1:
+                    wait_time = 2 ** attempt  # Exponential backoff: 1s, 2s, 4s
+                    logger.warning(f"TTS attempt {attempt + 1} failed: {e}, retrying in {wait_time}s...")
+                    await asyncio.sleep(wait_time)
+                else:
+                    logger.error(f"TTS failed after {max_retries} attempts")
+                    raise
+
+    async def _synthesize_attempt(self, text_tokens: list, attempt: int) -> AsyncIterator[np.ndarray]:
+        """Single synthesis attempt."""
         if self.is_cancelled():
             raise asyncio.CancelledError("TTS task was cancelled")
 
@@ -61,6 +88,9 @@ class CartesiaTTSClient(CancellableTask):
 
         start_time = time.time()
         first_chunk_time = None
+
+        if attempt > 0:
+            logger.info(f"TTS retry attempt {attempt + 1}")
 
         try:
             async with aiohttp.ClientSession() as session:
@@ -75,7 +105,7 @@ class CartesiaTTSClient(CancellableTask):
                         nonlocal text_buffer
                         token_count = 0
                         try:
-                            async for token in text_stream:
+                            for token in text_tokens:
                                 if self.is_cancelled():
                                     logger.debug("TTS send_text cancelled")
                                     break

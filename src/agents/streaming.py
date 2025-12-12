@@ -6,7 +6,6 @@ Uses WebSocket/SSE streaming APIs for ASR, LLM, and TTS.
 import asyncio
 import logging
 from typing import Optional
-import numpy as np
 
 from src.core.events import EventBus, Event, EventType
 from src.core.state_machine import StateMachine, AgentState
@@ -72,6 +71,7 @@ class StreamingVoiceAgent:
         # Playback completion tracking
         self.pending_playback_chunks = 0
         self.pending_playback_sequence_id: Optional[str] = None
+        self.playback_total_duration = 0.0  # Track total duration of all chunks
 
     async def start(self):
         """Start the streaming voice agent."""
@@ -153,15 +153,28 @@ class StreamingVoiceAgent:
             audio_chunk = event.data.get("audio_chunk")
             if audio_chunk is not None:
                 await self.audio_playback.play_chunk(audio_chunk)
-                # Track pending chunks
+                # Track pending chunks and total duration
+                chunk_duration = len(audio_chunk) / self.audio_playback.sample_rate
                 self.pending_playback_chunks += 1
+                self.playback_total_duration += chunk_duration
                 self.pending_playback_sequence_id = event.sequence_id
-                # Start a task to check if playback is complete after this chunk finishes
-                asyncio.create_task(self._check_playback_complete(audio_chunk, event.sequence_id))
+                logger.debug(f"TTS chunk queued: duration={chunk_duration:.3f}s, total_duration={self.playback_total_duration:.3f}s, pending={self.pending_playback_chunks}")
             return
 
         if event.type == EventType.LLM_TOKEN:
             # LLM tokens don't change state, just for monitoring
+            return
+
+        if event.type == EventType.TTS_COMPLETE:
+            # TTS complete - start timer to emit PLAYBACK_DONE when all chunks finish
+            logger.debug(f"TTS generation complete, waiting {self.playback_total_duration:.3f}s for playback to finish")
+            if self.playback_total_duration > 0 and event.sequence_id:
+                asyncio.create_task(self._wait_for_playback_complete(event.sequence_id))
+            return
+
+        if event.type == EventType.SPEECH_ENDED:
+            # Speech ended is informational - state changes on ASR_COMPLETE
+            logger.debug("Speech ended, waiting for ASR final result")
             return
 
         # Try to transition state
@@ -200,6 +213,7 @@ class StreamingVoiceAgent:
         frame_size = self.vad.frame_size
         is_speaking = False  # Track current VAD state
         last_playback_end_time = 0  # Track when playback ended for cooldown
+        was_playing = False  # Track previous playback state to detect transitions
 
         while self.is_running:
             try:
@@ -225,14 +239,20 @@ class StreamingVoiceAgent:
                 current_time = time.time()
                 cooldown_period = 0.5  # 500ms cooldown after playback ends
 
+                # Detect playback state changes
                 if self.audio_playback.is_playing:
-                    # Agent is speaking - suppress any speech detection
+                    # Currently playing
                     if is_speaking:
                         # Was detecting speech, but now we're playing - cancel it
                         is_speaking = False
                         logger.debug("Suppressing VAD during playback")
-                    last_playback_end_time = current_time
+                    was_playing = True
                     continue  # Skip VAD processing entirely while playing
+                elif was_playing:
+                    # Playback just ended (transition from playing → not playing)
+                    last_playback_end_time = current_time
+                    was_playing = False
+                    logger.debug(f"Playback ended, starting {cooldown_period}s cooldown")
 
                 # Cooldown period after playback
                 if current_time - last_playback_end_time < cooldown_period:
@@ -435,30 +455,34 @@ class StreamingVoiceAgent:
         # Reset playback tracking (chunks were cancelled, not played)
         self.pending_playback_chunks = 0
         self.pending_playback_sequence_id = None
+        self.playback_total_duration = 0.0
 
         logger.info("Response pipeline cancelled")
 
-    async def _check_playback_complete(self, audio_chunk: np.ndarray, sequence_id: str):
+    async def _wait_for_playback_complete(self, sequence_id: str):
         """
-        Check if playback is complete after this chunk finishes playing.
-        Called for each TTS chunk to detect when all audio has been played.
+        Wait for all queued audio chunks to finish playing, then emit PLAYBACK_DONE.
+        Called once when TTS completes, not per chunk.
         """
-        # Calculate how long this chunk will take to play
-        duration = len(audio_chunk) / self.audio_playback.sample_rate
+        total_duration = self.playback_total_duration
+        logger.info(f"Waiting {total_duration:.3f}s for {self.pending_playback_chunks} chunks to play")
 
-        # Wait for this chunk to finish playing
-        await asyncio.sleep(duration)
+        # Wait for all chunks to play
+        await asyncio.sleep(total_duration)
 
-        # Decrement pending count
-        self.pending_playback_chunks -= 1
+        # Add small buffer for safety
+        await asyncio.sleep(0.1)
 
-        # If this was the last chunk and queue is empty, emit PLAYBACK_DONE
-        if self.pending_playback_chunks == 0 and self.audio_playback.playback_queue.empty():
-            logger.info("All playback chunks completed - emitting PLAYBACK_DONE")
-            await self.event_bus.publish(
-                Event(type=EventType.PLAYBACK_DONE, sequence_id=sequence_id)
-            )
-            self.pending_playback_sequence_id = None
+        # Emit PLAYBACK_DONE
+        logger.info(f"All playback completed ({total_duration:.3f}s) - emitting PLAYBACK_DONE")
+        await self.event_bus.publish(
+            Event(type=EventType.PLAYBACK_DONE, sequence_id=sequence_id)
+        )
+
+        # Reset tracking
+        self.pending_playback_chunks = 0
+        self.pending_playback_sequence_id = None
+        self.playback_total_duration = 0.0
 
     async def _on_playback_complete(self):
         """Called when playback loop terminates (not used for normal playback completion)."""

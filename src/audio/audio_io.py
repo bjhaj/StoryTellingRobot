@@ -248,6 +248,15 @@ class AudioPlayback:
                 duration = len(audio_chunk) / self.sample_rate
                 await asyncio.sleep(duration)
 
+                # Chunk finished playing
+                self.is_playing = False
+
+                # Check if queue is empty (all chunks played)
+                # Use a small delay to ensure queue has time to update
+                await asyncio.sleep(0.01)
+                if self.playback_queue.empty():
+                    logger.debug("All audio chunks played, queue is empty")
+
                 # Check if we were stopped
                 if self.stop_flag.is_set():
                     logger.debug("Playback was interrupted")
